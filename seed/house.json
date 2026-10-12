@@ -1,0 +1,291 @@
+{
+ "version": 1,
+ "rooms": [
+  {
+   "id": "kitchen",
+   "name": "Kitchen",
+   "area": "Downstairs",
+   "zone": "A",
+   "fixedOwner": "cass"
+  },
+  {
+   "id": "living",
+   "name": "Living room",
+   "area": "Downstairs",
+   "zone": "B",
+   "fixedOwner": "grant"
+  },
+  {
+   "id": "hall",
+   "name": "Hallway",
+   "area": "Downstairs",
+   "zone": "B",
+   "fixedOwner": "cass"
+  },
+  {
+   "id": "bath",
+   "name": "Bathroom",
+   "area": "Upstairs",
+   "zone": "B",
+   "fixedOwner": "grant"
+  },
+  {
+   "id": "bedroom",
+   "name": "Bedroom",
+   "area": "Upstairs",
+   "zone": "shared",
+   "fixedOwner": "both"
+  },
+  {
+   "id": "laundry",
+   "name": "Laundry room",
+   "area": "Downstairs",
+   "zone": "B",
+   "fixedOwner": "cass"
+  },
+  {
+   "id": "yard",
+   "name": "Porch & yard",
+   "area": "Outside",
+   "zone": "A",
+   "fixedOwner": "grant"
+  }
+ ],
+ "chores": [
+  {
+   "id": "w-kitchen-put-away-dishes",
+   "title": "Put away dishes",
+   "room": "kitchen",
+   "freq": "weekly"
+  },
+  {
+   "id": "w-kitchen-wipe-counters-stove",
+   "title": "Wipe counters & stove",
+   "room": "kitchen",
+   "freq": "weekly"
+  },
+  {
+   "id": "w-kitchen-wipe-fridge",
+   "title": "Wipe fridge",
+   "room": "kitchen",
+   "freq": "weekly"
+  },
+  {
+   "id": "w-kitchen-sweep-floor",
+   "title": "Sweep floor",
+   "room": "kitchen",
+   "freq": "weekly"
+  },
+  {
+   "id": "w-kitchen-take-out-trash-recycling",
+   "title": "Take out trash & recycling",
+   "room": "kitchen",
+   "freq": "weekly"
+  },
+  {
+   "id": "w-living-dust-all-surfaces",
+   "title": "Dust all surfaces",
+   "room": "living",
+   "freq": "weekly"
+  },
+  {
+   "id": "w-living-vacuum-floor",
+   "title": "Vacuum floor",
+   "room": "living",
+   "freq": "weekly"
+  },
+  {
+   "id": "w-living-tidy-shelves",
+   "title": "Tidy shelves",
+   "room": "living",
+   "freq": "weekly"
+  },
+  {
+   "id": "w-hall-sweep-floor",
+   "title": "Sweep floor",
+   "room": "hall",
+   "freq": "weekly"
+  },
+  {
+   "id": "w-hall-tidy-shoes-coats",
+   "title": "Tidy shoes & coats",
+   "room": "hall",
+   "freq": "weekly"
+  },
+  {
+   "id": "w-bath-clean-sink-mirror",
+   "title": "Clean sink & mirror",
+   "room": "bath",
+   "freq": "weekly"
+  },
+  {
+   "id": "w-bath-clean-toilet",
+   "title": "Clean toilet",
+   "room": "bath",
+   "freq": "weekly"
+  },
+  {
+   "id": "w-bath-sweep-floor",
+   "title": "Sweep floor",
+   "room": "bath",
+   "freq": "weekly"
+  },
+  {
+   "id": "w-bedroom-change-sheets",
+   "title": "Change sheets",
+   "room": "bedroom",
+   "freq": "weekly",
+   "zone": "B",
+   "fixedOwner": "cass"
+  },
+  {
+   "id": "w-bedroom-dust-vacuum",
+   "title": "Dust & vacuum",
+   "room": "bedroom",
+   "freq": "weekly",
+   "zone": "A",
+   "fixedOwner": "grant"
+  },
+  {
+   "id": "w-laundry-wash-fold-towels",
+   "title": "Wash & fold towels",
+   "room": "laundry",
+   "freq": "weekly"
+  },
+  {
+   "id": "w-laundry-wipe-down-machines",
+   "title": "Wipe down machines",
+   "room": "laundry",
+   "freq": "weekly"
+  },
+  {
+   "id": "w-yard-sweep-porch",
+   "title": "Sweep porch",
+   "room": "yard",
+   "freq": "weekly"
+  },
+  {
+   "id": "w-kitchen-refill-soap",
+   "title": "Refill soap",
+   "room": "kitchen",
+   "freq": "weekly",
+   "prn": true
+  },
+  {
+   "id": "w-bath-empty-trash",
+   "title": "Empty trash",
+   "room": "bath",
+   "freq": "weekly",
+   "prn": true
+  },
+  {
+   "id": "m-kitchen-clean-out-fridge-freezer",
+   "title": "Clean out fridge & freezer",
+   "room": "kitchen",
+   "freq": "monthly"
+  },
+  {
+   "id": "m-kitchen-mop-floor",
+   "title": "Mop floor",
+   "room": "kitchen",
+   "freq": "monthly"
+  },
+  {
+   "id": "m-living-wipe-light-switches-doorknobs",
+   "title": "Wipe light switches & doorknobs",
+   "room": "living",
+   "freq": "monthly"
+  },
+  {
+   "id": "m-hall-dust-shelves",
+   "title": "Dust shelves",
+   "room": "hall",
+   "freq": "monthly"
+  },
+  {
+   "id": "m-bath-scrub-shower",
+   "title": "Scrub shower",
+   "room": "bath",
+   "freq": "monthly"
+  },
+  {
+   "id": "m-bath-mop-floor",
+   "title": "Mop floor",
+   "room": "bath",
+   "freq": "monthly"
+  },
+  {
+   "id": "m-bedroom-dust-blinds",
+   "title": "Dust blinds",
+   "room": "bedroom",
+   "freq": "monthly"
+  },
+  {
+   "id": "m-laundry-run-washer-clean-cycle",
+   "title": "Run washer clean cycle",
+   "room": "laundry",
+   "freq": "monthly"
+  },
+  {
+   "id": "m-yard-wipe-outdoor-furniture",
+   "title": "Wipe outdoor furniture",
+   "room": "yard",
+   "freq": "monthly"
+  },
+  {
+   "id": "s-hall-test-smoke-alarms",
+   "title": "Test smoke alarms",
+   "room": "hall",
+   "freq": "seasonal",
+   "months": [
+    3,
+    9
+   ]
+  },
+  {
+   "id": "s-living-wash-windows",
+   "title": "Wash windows",
+   "room": "living",
+   "freq": "seasonal",
+   "months": [
+    5,
+    10
+   ]
+  },
+  {
+   "id": "s-bedroom-rotate-mattress",
+   "title": "Rotate mattress",
+   "room": "bedroom",
+   "freq": "seasonal",
+   "months": [
+    1,
+    7
+   ]
+  },
+  {
+   "id": "s-yard-clean-gutters",
+   "title": "Clean gutters",
+   "room": "yard",
+   "freq": "seasonal",
+   "months": [
+    4,
+    11
+   ]
+  },
+  {
+   "id": "w-yard-mow-lawn",
+   "title": "Mow lawn",
+   "room": "yard",
+   "freq": "weekly",
+   "prn": true,
+   "months": [
+    5,
+    6,
+    7,
+    8,
+    9,
+    10
+   ]
+  }
+ ]
+}
