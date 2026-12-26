@@ -23,7 +23,7 @@ A household chore and project app for Grant and Cass. It's a static React 19 + T
 | `plans.json` | `items["<period>|<choreId>"] = {day?, dayBy?, owner?, skip?: {by, reason, at}}`. `owner` = covering for that period (accepted hand-off or "I'll do it"). Pruned after 120 days. |
 | `activity.json` | `items: Activity[]`, where `kind` is note/request/kudos/nudge/skip/standard/took/checkin. `ref` = `{type: chore|project|item, id, title, period?}`. Requests have `status` open/accepted/declined and `permanent`. Pruned after 180 days, except open requests. |
 
-All writes go through `GitHubStore.save(name, mutate, message)`. That function re-reads and re-applies `mutate` on a 409/422 sha conflict, so mutations must be **idempotent set operations** (e.g. "set done=true", not "toggle"). The commit message is user-visible history: write it as "Grant did X".
+All writes go through `mutate(name, fn, message)` in `useData()`. It runs `fn` once on what's on screen, turns the result into a short list of edits (`diff()`), and puts that on a waiting list in localStorage (`lc:waiting:<repo>`), shared by every open tab. `flush()` sends the list in order, one tab at a time, through `GitHubStore.save()`, which re-reads on a 409/422 sha conflict and applies the edits again with `applyEdits()`. So a change survives no signal, a restart and a retry, and it only touches the fields it names. Rules that follow from that: change only what the person changed (forms use `mergeForm(x, was, now)`), give new list items an `id`, and make undo take back only its own change, because the other phone may have added something since. The commit message is user-visible history: write it as "Grant did X".
 
 ## Ownership rules (`inst()` → `baseOwner` → `roomOwner`)
 
