@@ -129,6 +129,10 @@ const DEFAULT_INK: Record<Person, string> = { grant: "blue", cass: "oxblood" };
 
 const lsGet = (k: string): string | null => { try { return localStorage.getItem(k); } catch { return null; } };
 const lsSet = (k: string, v: string) => { try { localStorage.setItem(k, v); } catch { /* private mode */ } };
+/** Same, but says whether it worked. */
+const lsKeep = (k: string, v: string): boolean => { try { localStorage.setItem(k, v); return true; } catch { return false; } };
+const lsDel = (k: string) => { try { localStorage.removeItem(k); } catch { /* private mode */ } };
+const lsJson = <T,>(k: string): T | null => { try { return JSON.parse(lsGet(k) ?? "null"); } catch { return null; } };
 
 const CONFIG_KEY = "lc:config";
 const DEFAULT_CONFIG: Config = { repo: "gphill1396/lovetta-chores-data", branch: "main", token: "" };
@@ -138,6 +142,97 @@ function loadConfig(): Config {
 }
 const saveConfig = (c: Config) => lsSet(CONFIG_KEY, JSON.stringify(c));
 const clone = <T,>(x: T): T => JSON.parse(JSON.stringify(x));
+
+/* ---------------------------------------------------------------- changes
+ * Every change is turned into a short list of edits ("set this field", "add this item"), so it can wait on
+ * the phone while there's no signal, survive a restart, and be applied on top of whatever the other phone
+ * saved in the meantime without touching anything else. */
+
+/** A step into the data: a key, or `{is}` for the list item whose id (or day, for work sessions) matches. */
+type Step = string | { by: "id" | "day"; is: string };
+type Edit =
+  | { op: "set"; path: Step[]; v: unknown; fresh?: boolean }          // fresh: there was nothing here before
+  | { op: "del"; path: Step[]; was?: unknown }
+  | { op: "add"; path: Step[]; v: any; by: "id" | "day"; at?: number } // at: place in the list, else the end
+  | { op: "days"; path: Step[]; add: string[]; del: string[] };
+interface Change { id: string; name: FileName; message: string; edits: Edit[] }
+
+const isObj = (x: unknown): x is Record<string, unknown> => !!x && typeof x === "object" && !Array.isArray(x);
+const same = (a: unknown, b: unknown) => JSON.stringify(a) === JSON.stringify(b);
+function keyedBy(a: unknown[], b: unknown[]): "id" | "day" | null {
+  const all = [...a, ...b];
+  if (!all.length) return null;
+  for (const k of ["id", "day"] as const) if (all.every((x) => isObj(x) && typeof x[k] === "string")) return k;
+  return null;
+}
+/** What changed between two versions of the same file. */
+function diff(a: unknown, b: unknown, path: Step[] = []): Edit[] {
+  if (same(a, b)) return [];
+  if (Array.isArray(a) && Array.isArray(b)) {
+    const by = keyedBy(a, b);
+    if (by) {
+      const A = new Map(a.map((x: any) => [x[by] as string, x])), B = new Map(b.map((x: any) => [x[by] as string, x]));
+      return [
+        ...a.filter((x: any) => !B.has(x[by])).map((x: any): Edit => ({ op: "del", path: [...path, { by, is: x[by] }] })),
+        ...b.flatMap((x: any, i): Edit[] => A.has(x[by]) ? diff(A.get(x[by]), x, [...path, { by, is: x[by] }]) : [{ op: "add", path, v: x, by, at: i < b.length - 1 ? i : undefined }]),
+      ];
+    }
+    if ([...a, ...b].length && [...a, ...b].every((x) => typeof x === "string")) {
+      return [{ op: "days", path, add: b.filter((x) => !a.includes(x)), del: a.filter((x) => !b.includes(x)) }];
+    }
+    return [{ op: "set", path, v: b }];
+  }
+  if (isObj(a) && isObj(b)) {
+    return [...new Set([...Object.keys(a), ...Object.keys(b)])].flatMap((k): Edit[] => {
+      const x = a[k], y = b[k], at = [...path, k];
+      // A list the app drops once it's empty: take out what was in it, not what the other phone added since.
+      if (y === undefined && Array.isArray(x) && x.length && (keyedBy(x, []) || x.every((z) => typeof z === "string"))) return diff(x, [], at);
+      if (y === undefined) return x === undefined ? [] : [{ op: "del", path: at, was: x }];
+      if (x === undefined) return isObj(y) ? diff({}, y, at) : Array.isArray(y) ? diff([], y, at) : [{ op: "set", path: at, v: y, fresh: true }];
+      return diff(x, y, at);
+    });
+  }
+  return [{ op: "set", path, v: b }];
+}
+/** Applies edits to `d` in place. Anything about an item the other phone has deleted is skipped. */
+function applyEdits<T>(d: T, edits: Edit[], name: FileName): T {
+  for (const e of edits) {
+    const last = e.path[e.path.length - 1];
+    let at: any = d;
+    const walk = e.op === "set" || e.op === "del" ? e.path.slice(0, -1) : e.path;
+    walk.forEach((step, i) => {
+      if (at === undefined) return;
+      if (typeof step !== "string") { at = Array.isArray(at) ? at.find((x: any) => x?.[step.by] === step.is) : undefined; return; }
+      if (at[step] === undefined) {
+        if (e.op === "del") { at = undefined; return; }
+        const next = i + 1 < walk.length ? walk[i + 1] : e.op === "set" ? last : null;
+        at[step] = next !== null && typeof next === "string" ? {} : [];
+      }
+      at = at[step];
+    });
+    if (at === undefined || at === null) continue;
+    if (e.op === "set") {
+      // Whoever checked a chore off first keeps the credit.
+      if (name === "log" && e.fresh && at[last as string] !== undefined) continue;
+      at[last as string] = e.v;
+    } else if (e.op === "del") {
+      if (typeof last !== "string") { const i = Array.isArray(at) ? at.findIndex((x: any) => x?.[last.by] === last.is) : -1; if (i >= 0) at.splice(i, 1); }
+      else if (name === "log" && at[last] !== undefined && !same(at[last], e.was)) continue; // someone else's check mark
+      else delete at[last];
+    } else if (Array.isArray(at)) {
+      if (e.op === "add") { if (!at.some((x: any) => x?.[e.by] === e.v[e.by])) at.splice(Math.min(e.at ?? at.length, at.length), 0, e.v); }
+      else { const next = [...new Set([...at.filter((x: string) => !e.del.includes(x)), ...e.add])].sort(); at.splice(0, at.length, ...next); }
+    }
+  }
+  return d;
+}
+/** Puts the fields that differ between `was` and `now` (a form before and after) onto `x`. */
+function mergeForm<T extends object>(x: T, was: T, now: T) {
+  for (const k of new Set([...Object.keys(was), ...Object.keys(now)]) as Set<keyof T>) {
+    if (same(was[k], now[k])) continue;
+    if (now[k] === undefined) delete x[k]; else x[k] = clone(now[k]);
+  }
+}
 
 interface Store {
   kind: "github" | "local";
@@ -178,6 +273,7 @@ class GitHubStore implements Store {
   private sha: Partial<Record<FileName, string>> = {};
   private etag: Partial<Record<FileName, string>> = {};
   private cache: Partial<Data> = {};
+  private puts: Partial<Record<FileName, number>> = {};
   constructor(private cfg: Config) {}
   private url(name: FileName) {
     const ref = this.cfg.branch ? `?ref=${encodeURIComponent(this.cfg.branch)}` : "";
@@ -191,17 +287,20 @@ class GitHubStore implements Store {
       ...extra,
     };
   }
-  async load<K extends FileName>(name: K, fresh = false): Promise<Data[K]> {
+  async load<K extends FileName>(name: K, fresh = false, tries = 0): Promise<Data[K]> {
+    const puts = this.puts[name] ?? 0;
     const h: Record<string, string> = {};
     if (!fresh && this.etag[name] && this.cache[name]) h["If-None-Match"] = this.etag[name]!;
     const res = await fetch(this.url(name), { headers: this.headers(h), cache: "no-store" });
     if (res.status === 304) return this.cache[name] as Data[K];
     if (res.status === 404) {
+      // The file was here a moment ago, so this is GitHub or the token, not a missing file. Never write starter data over it.
+      if (this.sha[name]) throw await httpError(res);
       const seeded = clone(SEED[name]);
       try { await this.put(name, seeded, `Set up ${name}.json`); }
       catch (e) {
-        // The other phone created it a moment ago; read theirs instead.
-        if (e instanceof HttpError && e.status === 422) return this.load(name, true);
+        // The other phone created it a moment ago, or the repo was busy; read it again.
+        if (e instanceof HttpError && (e.status === 409 || e.status === 422) && tries < 5) { await pause(150 * (tries + 1)); return this.load(name, true, tries + 1); }
         throw e;
       }
       return seeded;
@@ -209,6 +308,8 @@ class GitHubStore implements Store {
     if (!res.ok) throw await httpError(res);
     const body = await res.json();
     const data = JSON.parse(b64decode(body.content)) as Data[K];
+    // A save finished while this was on its way, so what it says is already out of date.
+    if (puts !== (this.puts[name] ?? 0)) return this.cache[name] as Data[K];
     this.sha[name] = body.sha;
     const et = res.headers.get("ETag");
     if (et) this.etag[name] = et;
@@ -227,12 +328,19 @@ class GitHubStore implements Store {
     this.sha[name] = out.content.sha;
     delete this.etag[name];
     (this.cache as any)[name] = data;
+    this.puts[name] = (this.puts[name] ?? 0) + 1;
   }
   async save<K extends FileName>(name: K, mutate: (d: Data[K]) => Data[K], message: string): Promise<Data[K]> {
     let lastErr: unknown;
+    let cached = !!this.cache[name];
     for (let attempt = 0; attempt < 5; attempt++) {
-      const current = attempt === 0 && this.cache[name] ? (this.cache[name] as Data[K]) : await this.load(name, true);
-      const next = mutate(clone(current));
+      if (attempt > 1) await pause(200 * attempt);
+      let current = cached ? (this.cache[name] as Data[K]) : await this.load(name, true);
+      let next = mutate(clone(current));
+      // Already there (say the last try did save, but the answer got lost)? Make sure, then skip the extra commit.
+      if (cached && same(next, current)) { current = await this.load(name, true); next = mutate(clone(current)); }
+      cached = false;
+      if (same(next, current)) return current;
       try { await this.put(name, next, message); return next; }
       catch (e) {
         lastErr = e;
@@ -243,6 +351,8 @@ class GitHubStore implements Store {
     throw lastErr;
   }
 }
+
+const pause = (ms: number) => new Promise((done) => setTimeout(done, ms));
 
 async function httpError(res: Response): Promise<HttpError> {
   let detail = "";
@@ -410,62 +520,151 @@ interface Inst {
 
 /* ================================================================ hooks */
 
+const uid = (p: string) => p + Date.now().toString(36) + Math.random().toString(36).slice(2, 6);
+
 type SyncState = "idle" | "saving" | "error" | "offline";
 
-function useData(store: Store | null) {
-  const [data, setData] = useState<Data | null>(null);
+function useData(store: Store | null, repo: string) {
+  /** What the data repo says, and the changes on this phone it doesn't have yet. The screen shows both together. */
+  const [base, setBaseState] = useState<Data | null>(null);
+  const [waiting, setWaitingState] = useState<Change[]>([]);
   const [error, setError] = useState<string | null>(null);
   const [sync, setSync] = useState<SyncState>("idle");
-  const pending = useRef(0);
+  const baseRef = useRef<Data | null>(null);
+  const waitingRef = useRef<Change[]>([]);
+  const stored = useRef(true);      // false while the phone refuses to store anything, so the copy in memory counts
+  const flushing = useRef(false);
+  const changes = useRef(0);        // goes up with every change, so a slower, older answer can be ignored
+  const me = useMemo(() => uid("t"), []);
+  const boxKey = `lc:waiting:${store?.kind === "local" ? "local" : repo}`, leaseKey = `${boxKey}:sending`;
 
-  const reload = useCallback(async () => {
+  const setBase = useCallback((d: Data | null) => { baseRef.current = d; setBaseState(d); }, []);
+  // The waiting list lives in storage, not in this tab: every open tab adds to and sends from the same one.
+  const readBox = useCallback(() => (stored.current ? lsJson<Change[]>(boxKey) ?? [] : waitingRef.current), [boxKey]);
+  const writeBox = useCallback((list: Change[]) => {
+    waitingRef.current = list;
+    stored.current = lsKeep(boxKey, JSON.stringify(list));
+    setWaitingState(list);
+  }, [boxKey]);
+  const fold = useCallback((c: Change) => {
+    const d = baseRef.current;
+    if (d) setBase({ ...d, [c.name]: applyEdits(clone(d[c.name]), c.edits, c.name) });
+  }, [setBase]);
+
+  const fail = useCallback((e: unknown) => {
+    const n = waitingRef.current.length, offline = e instanceof TypeError;
+    const kept = n ? ` ${n === 1 ? "1 change is" : `${n} changes are`} waiting on this phone and will save by ${n === 1 ? "itself" : "themselves"}${offline ? " when you're back online" : " once this is sorted"}.` : "";
+    setError((offline ? "Can't reach GitHub. Check your connection, then tap Try again." : (e as Error).message) + kept);
+    setSync(offline ? "offline" : n ? "error" : "offline");
+  }, []);
+
+  /** Only one tab sends at a time. The claim runs out on its own if that tab is closed halfway. */
+  const claim = useCallback(async () => {
+    const cur = lsJson<{ id: string; until: number }>(leaseKey), now = Date.now();
+    if (cur && cur.id !== me && cur.until > now && cur.until < now + 120_000) return false;
+    const mine = JSON.stringify({ id: me, until: now + 60_000 });
+    if (cur?.id === me) { lsKeep(leaseKey, mine); return true; }
+    if (!lsKeep(leaseKey, mine)) return true; // no storage means no other tab shares this list
+    await pause(30);
+    return lsJson<{ id: string }>(leaseKey)?.id === me;
+  }, [leaseKey, me]);
+  const release = useCallback(() => { if (lsJson<{ id: string }>(leaseKey)?.id === me) lsDel(leaseKey); }, [leaseKey, me]);
+
+  const reload = useCallback(async (): Promise<void> => {
     if (!store) return;
+    const at = changes.current;
     try {
       const parts = await Promise.all(FILES.map((f) => store.load(f)));
-      if (pending.current > 0) return;
-      setData(Object.fromEntries(FILES.map((f, i) => [f, parts[i]])) as unknown as Data);
+      if (at !== changes.current && baseRef.current) return flushing.current ? undefined : reload();
+      setBase(Object.fromEntries(FILES.map((f, i) => [f, parts[i]])) as unknown as Data);
+      if (!waitingRef.current.length) { setError(null); if (!flushing.current) setSync("idle"); }
+    } catch (e) { fail(e); }
+  }, [store, setBase, fail]);
+
+  const flush = useCallback(async () => {
+    if (!store || flushing.current || !readBox().length) return;
+    flushing.current = true;
+    try {
+      for (let c = readBox()[0]; c; c = readBox()[0]) {
+        setSync("saving");
+        if (!await claim()) { window.setTimeout(() => flushRef.current(), 5000); return; }
+        const { name, edits, message, id } = c;
+        const saved = await store.save(name, (d) => applyEdits(d, edits, name), message);
+        changes.current++;
+        if (baseRef.current) setBase({ ...baseRef.current, [name]: saved });
+        writeBox(readBox().filter((x) => x.id !== id));
+      }
+      setSync("idle");
       setError(null);
-      setSync((s) => (s === "offline" ? "idle" : s));
-    } catch (e) {
-      setError(e instanceof TypeError ? "Can't reach GitHub. Check your connection, then tap Try again." : (e as Error).message);
-      setSync("offline");
-    }
-  }, [store]);
+    } catch (e) { fail(e); }
+    finally { flushing.current = false; release(); }
+  }, [store, readBox, writeBox, claim, release, setBase, fail]);
+  const flushRef = useRef(flush);
+  flushRef.current = flush;
 
   useEffect(() => {
-    setData(null);
-    reload();
+    setBase(null);
+    setError(null);
+    stored.current = true;
+    waitingRef.current = readBox();
+    setWaitingState(waitingRef.current);
+    reload().then(() => flush());
     if (!store || store.kind !== "github") return;
-    const tick = () => { if (document.visibilityState === "visible") reload(); };
+    const tick = () => { if (document.visibilityState === "visible") flush().then(reload); };
+    const onHide = () => { if (document.visibilityState !== "visible") release(); };
+    const onStorage = (e: StorageEvent) => {
+      if (e.key !== boxKey) return;
+      // Another tab added a change or finished saving some. What left the list is in the data repo now.
+      const now = lsJson<Change[]>(boxKey) ?? [], left = new Set(now.map((c) => c.id));
+      changes.current++;
+      waitingRef.current.filter((c) => !left.has(c.id)).forEach(fold);
+      waitingRef.current = now;
+      setWaitingState(now);
+      if (!now.length && !flushing.current) { setSync("idle"); setError(null); }
+    };
     const id = window.setInterval(tick, 30_000);
     document.addEventListener("visibilitychange", tick);
+    document.addEventListener("visibilitychange", onHide);
     window.addEventListener("focus", tick);
+    window.addEventListener("online", tick);
+    window.addEventListener("pagehide", release);
+    window.addEventListener("storage", onStorage);
     return () => {
       window.clearInterval(id);
       document.removeEventListener("visibilitychange", tick);
+      document.removeEventListener("visibilitychange", onHide);
       window.removeEventListener("focus", tick);
+      window.removeEventListener("online", tick);
+      window.removeEventListener("pagehide", release);
+      window.removeEventListener("storage", onStorage);
     };
-  }, [store, reload]);
+  }, [store, boxKey, reload, flush, release, readBox, fold, setBase]);
+
+  const data = useMemo<Data | null>(() => (base ? withChanges(base, waiting) : null), [base, waiting]);
 
   const mutate = useCallback(async <K extends FileName>(name: K, fn: (d: Data[K]) => Data[K], message: string) => {
-    if (!store) return;
-    setData((d) => (d ? { ...d, [name]: fn(clone(d[name])) } : d));
-    pending.current++;
+    if (!store || !baseRef.current) return;
+    const before = withChanges(baseRef.current, readBox())[name];
+    const edits = diff(before, JSON.parse(JSON.stringify(fn(clone(before)))));
+    if (!edits.length) return;
+    changes.current++;
+    writeBox([...readBox(), { id: uid("w"), name, message, edits }]);
     setSync("saving");
-    try {
-      const saved = await store.save(name, fn, message);
-      setData((d) => (d ? { ...d, [name]: saved } : d));
-      pending.current--;
-      if (pending.current === 0) setSync("idle");
-    } catch (e) {
-      pending.current--;
-      setSync("error");
-      setError(e instanceof TypeError ? "That change didn't save because GitHub couldn't be reached. Tap Try again." : (e as Error).message);
-      try { const fresh = await store.load(name, true); setData((d) => (d ? { ...d, [name]: fresh } : d)); } catch { /* keep error */ }
-    }
-  }, [store]);
+    await flush();
+  }, [store, readBox, writeBox, flush]);
 
-  return { data, error, sync, reload, mutate, clearError: () => setError(null) };
+  const retry = useCallback(() => { setError(null); flush().then(reload); }, [flush, reload]);
+  return { data, error, sync, waiting: waiting.length, retry, mutate, clearError: () => setError(null) };
+}
+function withChanges(base: Data, waiting: Change[]): Data {
+  if (!waiting.length) return base;
+  const out = { ...base } as Record<FileName, any>;
+  const touched = new Set<FileName>();
+  for (const c of waiting) {
+    if (!touched.has(c.name)) { out[c.name] = clone(out[c.name]); touched.add(c.name); }
+    applyEdits(out[c.name], c.edits, c.name);
+  }
+  return out as Data;
 }
 type Mutate = ReturnType<typeof useData>["mutate"];
 
@@ -481,7 +680,6 @@ function useDark() {
   return dark;
 }
 
-const uid = (p: string) => p + Date.now().toString(36) + Math.random().toString(36).slice(2, 6);
 const nowIso = () => new Date().toISOString();
 
 /* ============================================================== context */
@@ -536,12 +734,15 @@ function makeActions(data: Data, me: Person, mutate: Mutate, toast: Ctx["toast"]
       if (!p.day && !p.owner && !p.skip) delete d.items[key]; else d.items[key] = p;
       return prunePlans(d);
     }, msg);
+  /** Undoing something the other person was told about takes the message back too. */
+  const unsay = (id: string, title: string) =>
+    mutate("activity", (d) => ({ ...d, items: d.items.filter((x) => x.id !== id) }), `${N} took back an update about "${title}"`);
   const act = {
     setDone(i: Inst, on: boolean, silent = false) {
-      const prev = data.log.done[i.key];
+      const prev = data.log.done[i.key], at = nowIso();
       const cutoff = Date.now() - 400 * 864e5;
       mutate("log", (d) => {
-        if (on) d.done[i.key] = { by: me, at: nowIso() }; else delete d.done[i.key];
+        if (on) d.done[i.key] = d.done[i.key] ?? { by: me, at }; else delete d.done[i.key];
         for (const k of Object.keys(d.done)) {
           const s = periodStart(k.split("|")[0]);
           if (s && s.getTime() < cutoff) delete d.done[k];
@@ -549,31 +750,35 @@ function makeActions(data: Data, me: Person, mutate: Mutate, toast: Ctx["toast"]
         return d;
       }, `${N} ${on ? "checked off" : "unchecked"} "${i.c.title}"`);
       if (!silent) toast(on ? `Checked off ${i.c.title}` : `Unchecked ${i.c.title}`, () =>
-        mutate("log", (d) => { if (prev) d.done[i.key] = prev; else delete d.done[i.key]; return d; }, `${N} undid a change to "${i.c.title}"`));
+        mutate("log", (d) => { if (prev) d.done[i.key] = prev; else if (d.done[i.key]?.by === me && d.done[i.key].at === at) delete d.done[i.key]; return d; }, `${N} undid a change to "${i.c.title}"`));
     },
     planDay(i: Inst, day: string | null) {
-      const prev = i.plan?.day;
+      const prev = i.plan?.day, prevBy = i.plan?.dayBy;
       setPlan(i.key, (p) => { if (day) { p.day = day; p.dayBy = me; } else { delete p.day; delete p.dayBy; } },
         day ? `${N} planned "${i.c.title}" for ${DAYS_LONG[parseDay(day).getDay()]}` : `${N} unplanned "${i.c.title}"`);
       toast(day ? `${i.c.title} is on ${DAYS_LONG[parseDay(day).getDay()]}` : `${i.c.title} has no day now`, () =>
-        setPlan(i.key, (p) => { if (prev) p.day = prev; else delete p.day; }, `${N} undid planning "${i.c.title}"`));
+        setPlan(i.key, (p) => { if (prev) p.day = prev; else delete p.day; if (prev && prevBy) p.dayBy = prevBy; else delete p.dayBy; }, `${N} undid planning "${i.c.title}"`));
     },
     skip(i: Inst, reason: string | null) {
-      const prev = i.plan?.skip;
+      const prev = i.plan?.skip, told = reason && i.owner !== me ? uid("a") : null;
       setPlan(i.key, (p) => { if (reason) p.skip = { by: me, reason, at: nowIso() }; else delete p.skip; },
         reason ? `${N} skipped "${i.c.title}": ${reason}` : `${N} un-skipped "${i.c.title}"`);
-      if (reason && i.owner !== me) {
-        mutate("activity", addActivity({ id: uid("a"), at: nowIso(), by: me, kind: "skip", ref: { type: "chore", id: i.c.id, title: i.c.title, period: i.period }, text: reason, to: other(me) }), `${N} skipped "${i.c.title}"`);
+      if (reason && told) {
+        mutate("activity", addActivity({ id: told, at: nowIso(), by: me, kind: "skip", ref: { type: "chore", id: i.c.id, title: i.c.title, period: i.period }, text: reason, to: other(me) }), `${N} skipped "${i.c.title}"`);
       }
-      toast(reason ? `Skipped ${i.c.title} for now` : `${i.c.title} is back on the list`, () =>
-        setPlan(i.key, (p) => { if (prev) p.skip = prev; else delete p.skip; }, `${N} undid skipping "${i.c.title}"`));
+      toast(reason ? `Skipped ${i.c.title} for now` : `${i.c.title} is back on the list`, () => {
+        setPlan(i.key, (p) => { if (prev) p.skip = prev; else delete p.skip; }, `${N} undid skipping "${i.c.title}"`);
+        if (told) unsay(told, i.c.title);
+      });
     },
     take(i: Inst) {
-      const prev = i.plan?.owner;
+      const prev = i.plan?.owner, told = uid("a");
       setPlan(i.key, (p) => { p.owner = me; }, `${N} took "${i.c.title}"`);
-      mutate("activity", addActivity({ id: uid("a"), at: nowIso(), by: me, kind: "took", ref: { type: "chore", id: i.c.id, title: i.c.title, period: i.period }, to: other(me) }), `${N} took "${i.c.title}"`);
-      toast(`${i.c.title} is yours this time`, () =>
-        setPlan(i.key, (p) => { if (prev) p.owner = prev; else delete p.owner; }, `${N} gave back "${i.c.title}"`));
+      mutate("activity", addActivity({ id: told, at: nowIso(), by: me, kind: "took", ref: { type: "chore", id: i.c.id, title: i.c.title, period: i.period }, to: other(me) }), `${N} took "${i.c.title}"`);
+      toast(`${i.c.title} is yours this time`, () => {
+        setPlan(i.key, (p) => { if (prev) p.owner = prev; else delete p.owner; }, `${N} gave back "${i.c.title}"`);
+        unsay(told, i.c.title);
+      });
     },
     request(i: Inst, note: string, permanent: boolean) {
       mutate("activity", addActivity({
@@ -649,9 +854,10 @@ function makeActions(data: Data, me: Person, mutate: Mutate, toast: Ctx["toast"]
         `${N} edited a note on "${a.ref?.title}"`);
       toast("Note updated");
     },
-    saveChore(c: Chore) {
+    /** was = the chore as the form opened it. Only what was edited is saved. Same for rooms and projects. */
+    saveChore(c: Chore, was: Chore) {
       const isNew = !data.house.chores.some((x) => x.id === c.id);
-      mutate("house", (d) => { const i = d.chores.findIndex((x) => x.id === c.id); if (i >= 0) d.chores[i] = c; else d.chores.push(c); return d; },
+      mutate("house", (d) => { const x = d.chores.find((y) => y.id === c.id); if (x) mergeForm(x, was, c); else if (isNew) d.chores.push(c); return d; },
         `${N} ${isNew ? "added" : "edited"} chore "${c.title}"`);
       toast(isNew ? `Added ${c.title}` : `Saved ${c.title}`);
     },
@@ -664,17 +870,17 @@ function makeActions(data: Data, me: Person, mutate: Mutate, toast: Ctx["toast"]
         return d;
       }, `${N} restored chore "${c.title}"`));
     },
-    saveRoom(r: Room) {
+    saveRoom(r: Room, was: Room) {
       const isNew = !data.house.rooms.some((x) => x.id === r.id);
-      mutate("house", (d) => { const i = d.rooms.findIndex((x) => x.id === r.id); if (i >= 0) d.rooms[i] = r; else d.rooms.push(r); return d; },
+      mutate("house", (d) => { const x = d.rooms.find((y) => y.id === r.id); if (x) mergeForm(x, was, r); else if (isNew) d.rooms.push(r); return d; },
         `${N} ${isNew ? "added" : "edited"} room ${r.name}`);
     },
     removeRoom(r: Room) {
       mutate("house", (d) => ({ ...d, rooms: d.rooms.filter((x) => x.id !== r.id) }), `${N} removed room ${r.name}`);
     },
-    saveProject(p: Project) {
+    saveProject(p: Project, was: Project) {
       const isNew = !data.projects.projects.some((x) => x.id === p.id);
-      mutate("projects", (d) => { const i = d.projects.findIndex((x) => x.id === p.id); if (i >= 0) d.projects[i] = p; else d.projects.unshift(p); return d; },
+      mutate("projects", (d) => { const x = d.projects.find((y) => y.id === p.id); if (x) mergeForm(x, was, p); else if (isNew) d.projects.unshift(p); return d; },
         `${N} ${isNew ? "added" : "updated"} project "${p.task}"`);
       toast(isNew ? `Added ${p.task}` : `Saved ${p.task}`);
     },
@@ -708,23 +914,36 @@ function makeActions(data: Data, me: Person, mutate: Mutate, toast: Ctx["toast"]
       }, `${N} planned "${p.task}": ${text}`);
       toast(`${p.task}: ${text}`, () => mutate("projects", (d) => {
         const x = d.projects.find((y) => y.id === p.id);
-        if (x) for (const k of ["days", "week", "month", "focus"] as const) { if (prev[k] === undefined) delete x[k]; else (x as any)[k] = prev[k]; }
+        if (!x) return d;
+        if (patch.days !== undefined) {
+          const was = prev.days ?? [], days = (x.days ?? []).filter((y) => was.includes(y) || !patch.days!.includes(y)).concat(was.filter((y) => !patch.days!.includes(y)));
+          if (days.length) x.days = [...new Set(days)].sort(); else delete x.days;
+        }
+        for (const k of ["week", "month", "focus"] as const) {
+          if (patch[k === "focus" ? "week" : k] === undefined) continue;
+          if (prev[k] === undefined) delete x[k]; else x[k] = prev[k];
+        }
         return d;
       }, `${N} undid planning "${p.task}"`));
     },
     session(p: Project, day: string, on: boolean) {
-      const prev = { sessions: clone(p.sessions ?? []), status: p.status };
+      const removed = clone((p.sessions ?? []).filter((y) => y.day === day)), status = p.status, at = nowIso();
       mutate("projects", (d) => {
         const x = d.projects.find((y) => y.id === p.id);
         if (!x) return d;
         const list = (x.sessions ?? []).filter((y) => y.day !== day);
-        if (on) { list.push({ by: me, at: nowIso(), day }); if (x.status === "todo") x.status = "doing"; }
+        if (on) { list.push({ by: me, at, day }); if (x.status === "todo") x.status = "doing"; }
         if (list.length) x.sessions = list; else delete x.sessions;
         return d;
       }, on ? `${N} worked on "${p.task}"` : `${N} removed a work day from "${p.task}"`);
       const undo = () => mutate("projects", (d) => {
         const x = d.projects.find((y) => y.id === p.id);
-        if (x) { if (prev.sessions.length) x.sessions = prev.sessions; else delete x.sessions; x.status = prev.status; }
+        if (!x) return d;
+        // Take back only this tap: work the other person logged stays.
+        const list = (x.sessions ?? []).filter((y) => !(on && y.by === me && y.at === at));
+        if (!on) for (const y of removed) if (!list.some((z) => z.day === y.day)) list.push(y);
+        if (list.length) x.sessions = list; else delete x.sessions;
+        if (on && x.status === "doing") x.status = status;
         return d;
       }, `${N} undid a work day on "${p.task}"`);
       if (on) toast(`Logged work on ${p.task}`, undo, { label: "It's finished", run: () => act.projectStatus({ ...p, status: "doing" }, "done") });
@@ -736,10 +955,13 @@ function makeActions(data: Data, me: Person, mutate: Mutate, toast: Ctx["toast"]
       act.session(p, day, !isChecked);
     },
     takeProject(p: Project) {
-      const prev = p.lead;
+      const prev = p.lead, told = uid("a");
       mutate("projects", (d) => { const x = d.projects.find((y) => y.id === p.id); if (x) x.lead = me; return d; }, `${N} took the lead on "${p.task}"`);
-      mutate("activity", addActivity({ id: uid("a"), at: nowIso(), by: me, kind: "took", to: other(me), ref: { type: "project", id: p.id, title: p.task } }), `${N} took "${p.task}"`);
-      toast(`You lead ${p.task} now`, () => mutate("projects", (d) => { const x = d.projects.find((y) => y.id === p.id); if (x) x.lead = prev; return d; }, `${N} gave back "${p.task}"`));
+      mutate("activity", addActivity({ id: told, at: nowIso(), by: me, kind: "took", to: other(me), ref: { type: "project", id: p.id, title: p.task } }), `${N} took "${p.task}"`);
+      toast(`You lead ${p.task} now`, () => {
+        mutate("projects", (d) => { const x = d.projects.find((y) => y.id === p.id); if (x) x.lead = prev; return d; }, `${N} gave back "${p.task}"`);
+        unsay(told, p.task);
+      });
     },
     requestProject(p: Project, note: string) {
       mutate("activity", addActivity({
@@ -1799,7 +2021,7 @@ function useFeed(): FeedItem[] {
         case "skip": node = <>{who} skipped {t}: {a.text}.</>; break;
         case "standard": node = <>{who} changed what done means for {t}: <span className="quote">“{a.text}”</span></>; break;
         case "took": node = <>{who} took {t} this time.</>; break;
-        case "checkin": node = <>{who} finished the weekly check-in. <span className="soft">{a.text}</span></>; break;
+        case "checkin": node = <>{who} finished the {a.id.startsWith("mcheckin-") ? "monthly" : "weekly"} check-in. <span className="soft">{a.text}</span></>; break;
         case "request": node = null; break;
       }
       items.push({ id: a.id, at: a.answeredAt && a.kind === "request" ? a.answeredAt : a.at, by: a.kind === "request" && a.answeredAt ? a.to! : a.by, node, a, isRequest: a.kind === "request" });
@@ -1828,19 +2050,31 @@ function useFeed(): FeedItem[] {
   }, [data, me, now]);
 }
 
+/** What this person has seen. `before` is the old "looked at" time; since then each item is remembered by itself,
+ *  so an update that arrives late (the other phone had no signal) still shows as new. */
+interface Seen { before: string; ids: string[] }
+const seenId = (f: FeedItem) => `${f.id}@${f.at}`;
+function readSeen(me: Person): Seen {
+  const raw = lsGet(SEEN_KEY(me)) ?? "";
+  if (raw.startsWith("{")) { const s = lsJson<Seen>(SEEN_KEY(me)); if (s && Array.isArray(s.ids)) return s; }
+  return { before: raw.startsWith("{") ? "" : raw, ids: [] };
+}
+const isNew = (f: FeedItem, me: Person, seen: Seen) => f.by !== me && f.at > seen.before && !seen.ids.includes(seenId(f));
+
 function useUnread() {
   const feed = useFeed();
   const { me } = useApp();
-  const [seen, setSeenState] = useState(() => lsGet(SEEN_KEY(me)) ?? "");
+  const [seen, setSeenState] = useState(() => readSeen(me));
   useEffect(() => {
-    const f = () => setSeenState(lsGet(SEEN_KEY(me)) ?? "");
+    const f = () => setSeenState(readSeen(me));
+    f();
     window.addEventListener("lc:seen", f);
     return () => window.removeEventListener("lc:seen", f);
   }, [me]);
-  return feed.filter((f) => f.by !== me && f.at > seen && !(f.isRequest && f.a?.status === "open" && f.a.to !== me));
+  return feed.filter((f) => isNew(f, me, seen) && !(f.isRequest && f.a?.status === "open" && f.a.to !== me));
 }
-function markSeen(me: Person) {
-  lsSet(SEEN_KEY(me), new Date().toISOString());
+function markSeen(me: Person, feed: FeedItem[]) {
+  lsSet(SEEN_KEY(me), JSON.stringify({ before: readSeen(me).before, ids: feed.filter((f) => f.by !== me).map(seenId) }));
   window.dispatchEvent(new Event("lc:seen"));
 }
 function summarizeUnread(items: FeedItem[]): string {
@@ -1862,8 +2096,10 @@ function summarizeUnread(items: FeedItem[]): string {
 function InboxSheet({ onClose }: { onClose: () => void }) {
   const { me, now, act, data, openChore } = useApp();
   const feed = useFeed();
-  const [seen] = useState(() => lsGet(SEEN_KEY(me)) ?? "");
-  useEffect(() => () => markSeen(me), [me]);
+  const [seen] = useState(() => readSeen(me));
+  const shown = useRef(feed);
+  shown.current = feed;
+  useEffect(() => () => markSeen(me, shown.current), [me]);
   const openRequests = feed.filter((f) => f.isRequest && f.a?.status === "open");
   const rest = feed.filter((f) => !(f.isRequest && f.a?.status === "open"));
   const thankedKeys = new Set(data.activity.items.filter((a) => a.kind === "kudos" && a.by === me).map((a) => `${a.ref?.type}:${a.ref?.id}:${a.ref?.period ?? ""}`));
@@ -1879,7 +2115,7 @@ function InboxSheet({ onClose }: { onClose: () => void }) {
       {rest.length === 0 && openRequests.length === 0 && <p className="empty">Nothing here yet. Notes, requests and thank-yous will show up here.</p>}
       <ul className="feed">
         {rest.slice(0, 120).map((f) => {
-          const unread = f.by !== me && f.at > seen;
+          const unread = isNew(f, me, seen);
           const a = f.a;
           const canThank = a && f.by !== me && (f.id.startsWith("done:") || f.id.startsWith("proj:"));
           const thanked = canThank && thankedKeys.has(`${a!.ref?.type}:${a!.ref?.id}:${a!.ref?.period ?? ""}`);
@@ -1928,7 +2164,7 @@ function CheckinSheet({ onClose }: { onClose: () => void }) {
   const reviewDate = sunday ? now : addDays(now, -7);
   const planDate = sunday ? addDays(now, 1) : now;
   const planWeek = weekKey(planDate);
-  const review = data.house.chores.filter((c) => c.freq === "weekly" && !c.prn).map((c) => inst(c, reviewDate));
+  const review = data.house.chores.filter((c) => c.freq === "weekly" && !c.prn && isDue(c, reviewDate)).map((c) => inst(c, reviewDate));
   const per = (["grant", "cass"] as Person[]).map((p) => {
     const mine = review.filter((i) => isFor(i.owner, p) && !i.skipped);
     const slipped = mine.filter((i) => !i.mark);
@@ -2369,6 +2605,7 @@ function ProjectSheet({ id, onClose }: { id: string; onClose: () => void }) {
 function ProjectForm({ p, isNew, onClose }: { p: Project; isNew?: boolean; onClose: () => void }) {
   const { data, act, me } = useApp();
   const [f, setF] = useState<Project>(p);
+  const [was] = useState<Project>(p);
   const set = <K extends keyof Project>(k: K, v: Project[K]) => setF((x) => ({ ...x, [k]: v }));
   const categories = [...new Set(data.projects.projects.map((x) => x.category))].sort();
   const submit = (e: React.FormEvent) => {
@@ -2380,7 +2617,8 @@ function ProjectForm({ p, isNew, onClose }: { p: Project; isNew?: boolean; onClo
       lead: f.lead, status: f.status, cost: f.cost, notes: f.notes, links: f.links,
     };
     if (out.status === "done" && live?.status !== "done") { out.doneAt = nowIso(); out.doneBy = me; }
-    act.saveProject(out);
+    act.saveProject(out, live ? { ...live, task: was.task, category: was.category, priority: was.priority, effort: was.effort, size: was.size,
+      lead: was.lead, status: was.status, cost: was.cost, notes: was.notes, links: was.links } : was);
     onClose();
   };
   return (
@@ -2657,12 +2895,12 @@ function Editor({ onClose, startChore }: { onClose: () => void; startChore?: Cho
   const chores = data.house.chores.filter((c) => c.room === roomId);
 
   if (editing) return <ChoreForm c={editing} rooms={data.house.rooms} isNew={!data.house.chores.some((x) => x.id === editing.id)}
-    onSave={(c) => { act.saveChore(c); setEditing(null); if (startChore) onClose(); }}
+    onSave={(c) => { act.saveChore(c, editing); setEditing(null); if (startChore) onClose(); }}
     onClose={() => { setEditing(null); if (startChore) onClose(); }}
     onDelete={(c) => { act.removeChore(c); setEditing(null); if (startChore) onClose(); }} />;
   if (roomEdit) return <RoomForm r={roomEdit} isNew={!data.house.rooms.some((x) => x.id === roomEdit.id)}
     areas={[...new Set(data.house.rooms.map((r) => r.area))]} hasChores={data.house.chores.some((c) => c.room === roomEdit.id)}
-    onSave={(r) => { act.saveRoom(r); setRoomId(r.id); setRoomEdit(null); }} onClose={() => setRoomEdit(null)}
+    onSave={(r) => { act.saveRoom(r, roomEdit); setRoomId(r.id); setRoomEdit(null); }} onClose={() => setRoomEdit(null)}
     onDelete={(r) => { act.removeRoom(r); setRoomId(data.house.rooms.find((x) => x.id !== r.id)?.id ?? ""); setRoomEdit(null); }} />;
 
   return (
@@ -2849,7 +3087,7 @@ function App() {
     return config.mode === "local" ? new LocalStore() : new GitHubStore(config);
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [setup, config.mode, config.repo, config.branch, config.token]);
-  const { data, error, sync, reload, mutate, clearError } = useData(store);
+  const { data, error, sync, waiting, retry, mutate, clearError } = useData(store, config.repo);
   const [tab, setTab] = useState<Tab>(() => { const t = lsGet("lc:tab") ?? ""; return TABS.some((x) => x.id === t) ? (t as Tab) : OLD_TABS[t] ?? "today"; });
   const [panel, setPanel] = useState<null | { kind: "settings" } | { kind: "editor"; chore?: Chore } | { kind: "chore"; id: string } | { kind: "inbox" }
     | { kind: "checkin" } | { kind: "mcheckin" } | { kind: "project"; id: string } | { kind: "plan"; what: "chore" | "project"; id: string }>(null);
@@ -2859,7 +3097,14 @@ function App() {
   const dark = useDark();
 
   useEffect(() => lsSet("lc:tab", tab), [tab]);
-  useEffect(() => { const id = window.setInterval(() => setNow(new Date()), 60_000); return () => window.clearInterval(id); }, []);
+  useEffect(() => {
+    // Also the moment the app comes back: a phone put away on Sunday must not check Monday's chores off for last week.
+    const f = () => setNow(new Date());
+    const id = window.setInterval(f, 60_000);
+    document.addEventListener("visibilitychange", f);
+    window.addEventListener("focus", f);
+    return () => { window.clearInterval(id); document.removeEventListener("visibilitychange", f); window.removeEventListener("focus", f); };
+  }, []);
 
   const toast = useCallback((text: string, undo?: () => void, action?: ToastAction) => {
     const id = Date.now() + Math.random();
@@ -2908,8 +3153,8 @@ function App() {
     <div className="app" style={style}>
       {ctx ? (
         <AppCtx.Provider value={ctx}>
-          <TopBar sync={sync} local={config.mode === "local"} onInbox={() => setPanel({ kind: "inbox" })} onSettings={() => setPanel({ kind: "settings" })} />
-          {error && <ErrorBanner error={error} onRetry={() => { clearError(); reload(); }} onDismiss={clearError} />}
+          <TopBar sync={sync} waiting={waiting} local={config.mode === "local"} onInbox={() => setPanel({ kind: "inbox" })} onSettings={() => setPanel({ kind: "settings" })} />
+          {error && <ErrorBanner error={error} onRetry={retry} onDismiss={clearError} />}
           <main className="main">
             {tab === "today" ? <TodayView /> : tab === "plan" ? <PlanView /> : tab === "house" ? <HouseView /> : <ListsView />}
           </main>
@@ -2926,7 +3171,7 @@ function App() {
       ) : (
         <>
           <header className="top"><span className="brand">Lovetta</span></header>
-          {error && <ErrorBanner error={error} onRetry={() => { clearError(); reload(); }} onDismiss={clearError} />}
+          {error && <ErrorBanner error={error} onRetry={retry} onDismiss={clearError} />}
           <main className="main"><p className="empty">{error ? "Couldn't load the house. Check the message above." : "Loading the house…"}</p></main>
         </>
       )}
@@ -2949,7 +3194,7 @@ function App() {
   );
 }
 
-function TopBar({ sync, local, onInbox, onSettings }: { sync: SyncState; local: boolean; onInbox: () => void; onSettings: () => void }) {
+function TopBar({ sync, waiting, local, onInbox, onSettings }: { sync: SyncState; waiting: number; local: boolean; onInbox: () => void; onSettings: () => void }) {
   const unread = useUnread();
   const { data, me } = useApp();
   const asks = data.activity.items.filter((a) => a.kind === "request" && a.status === "open" && a.to === me).length;
@@ -2958,7 +3203,7 @@ function TopBar({ sync, local, onInbox, onSettings }: { sync: SyncState; local: 
     <header className="top">
       <span className="brand">Lovetta</span>
       <span className={`sync sync-${sync}`} role="status" aria-label={local ? "Not syncing" : sync === "idle" ? "Synced" : undefined}>
-        {local ? "Not syncing" : sync === "saving" ? "Saving…" : sync === "error" ? "Not saved" : sync === "offline" ? "Offline" : <span className="sync-ok" title="Synced">✓</span>}
+        {local ? "Not syncing" : sync === "saving" ? "Saving…" : sync === "error" || sync === "offline" ? (waiting ? `${waiting} waiting` : sync === "error" ? "Not saved" : "Offline") : <span className="sync-ok" title="Synced">✓</span>}
       </span>
       <button type="button" className="btn-quiet btn-inbox" onClick={onInbox} aria-label={badge ? `Inbox, ${badge} new` : "Inbox"}>
         Inbox{badge > 0 && <span className="badge">{badge}</span>}

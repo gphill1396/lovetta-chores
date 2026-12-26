@@ -19,6 +19,8 @@ The app is organized around time. Chores and projects live in **House**, you pla
 
 There are no push notifications: a static site has no server to send them. The inbox badge and the "since you last looked" card cover that, and the app refreshes every 30 seconds while it's open.
 
+Changes made without signal wait on the phone and save on their own once you're back online, even if you closed the app. The top bar shows how many are waiting.
+
 ## How it's put together
 
 | Repo | Visibility | Holds |
