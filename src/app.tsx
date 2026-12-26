@@ -151,11 +151,21 @@ const clone = <T,>(x: T): T => JSON.parse(JSON.stringify(x));
 /** A step into the data: a key, or `{is}` for the list item whose id (or day, for work sessions) matches. */
 type Step = string | { by: "id" | "day"; is: string };
 type Edit =
-  | { op: "set"; path: Step[]; v: unknown; fresh?: boolean }          // fresh: there was nothing here before
-  | { op: "del"; path: Step[]; was?: unknown }
+  | { op: "set"; path: Step[]; v: unknown; was?: unknown; fresh?: boolean } // fresh: there was nothing here before
+  | { op: "del"; path: Step[]; was?: any }
   | { op: "add"; path: Step[]; v: any; by: "id" | "day"; at?: number } // at: place in the list, else the end
   | { op: "days"; path: Step[]; add: string[]; del: string[] };
 interface Change { id: string; name: FileName; message: string; edits: Edit[] }
+/** Each data file remembers the last changes saved into it, so one that did save, but whose answer got lost, isn't
+ *  applied a second time over something newer. */
+function applyOnce<T>(d: T, c: Change): T {
+  const f = d as T & { applied?: string[] };
+  if (f.applied?.includes(c.id)) return d;
+  const before = JSON.stringify(d);
+  applyEdits(d, c.edits, c.name, true);
+  if (JSON.stringify(d) !== before) f.applied = [...(f.applied ?? []), c.id].slice(-200);
+  return d;
+}
 
 const isObj = (x: unknown): x is Record<string, unknown> => !!x && typeof x === "object" && !Array.isArray(x);
 const same = (a: unknown, b: unknown) => JSON.stringify(a) === JSON.stringify(b);
@@ -173,7 +183,7 @@ function diff(a: unknown, b: unknown, path: Step[] = []): Edit[] {
     if (by) {
       const A = new Map(a.map((x: any) => [x[by] as string, x])), B = new Map(b.map((x: any) => [x[by] as string, x]));
       return [
-        ...a.filter((x: any) => !B.has(x[by])).map((x: any): Edit => ({ op: "del", path: [...path, { by, is: x[by] }] })),
+        ...a.filter((x: any) => !B.has(x[by])).map((x: any): Edit => ({ op: "del", path: [...path, { by, is: x[by] }], was: x })),
         ...b.flatMap((x: any, i): Edit[] => A.has(x[by]) ? diff(A.get(x[by]), x, [...path, { by, is: x[by] }]) : [{ op: "add", path, v: x, by, at: i < b.length - 1 ? i : undefined }]),
       ];
     }
@@ -185,6 +195,7 @@ function diff(a: unknown, b: unknown, path: Step[] = []): Edit[] {
   if (isObj(a) && isObj(b)) {
     return [...new Set([...Object.keys(a), ...Object.keys(b)])].flatMap((k): Edit[] => {
       const x = a[k], y = b[k], at = [...path, k];
+      if (y === undefined && Array.isArray(x) && !x.length) return [];
       // A list the app drops once it's empty: take out what was in it, not what the other phone added since.
       if (y === undefined && Array.isArray(x) && x.length && (keyedBy(x, []) || x.every((z) => typeof z === "string"))) return diff(x, [], at);
       if (y === undefined) return x === undefined ? [] : [{ op: "del", path: at, was: x }];
@@ -192,16 +203,28 @@ function diff(a: unknown, b: unknown, path: Step[] = []): Edit[] {
       return diff(x, y, at);
     });
   }
-  return [{ op: "set", path, v: b }];
+  return [{ op: "set", path, v: b, was: typeof a === "object" ? undefined : a }];
 }
+/** The last version of anything deleted, as the data repo had it, so undo brings back what was really there. */
+const lastRemoved = new Map<string, any>();
+const asRemoved = <T extends { id: string }>(x: T): T => clone(lastRemoved.get(x.id) ?? x);
 /** Applies edits to `d` in place. Anything about an item the other phone has deleted is skipped. */
-function applyEdits<T>(d: T, edits: Edit[], name: FileName): T {
+function applyEdits<T>(d: T, edits: Edit[], name: FileName, saving = false): T {
+  // Taking back a work day that turns out to be the other person's: leave the project's status alone too.
+  const theirDay = new Set<string>();
+  if (name === "projects") for (const e of edits) {
+    const last = e.path[e.path.length - 1], proj = e.path[1];
+    if (e.op !== "del" || typeof last === "string" || last.by !== "day" || typeof proj === "string") continue;
+    const y = (d as any).projects?.find((x: any) => x?.id === proj.is)?.sessions?.find((x: any) => x?.day === last.is);
+    if (y && y.at !== e.was?.at) theirDay.add(proj.is);
+  }
   for (const e of edits) {
     const last = e.path[e.path.length - 1];
-    let at: any = d;
+    let at: any = d, parent: any, key: Step | undefined;
     const walk = e.op === "set" || e.op === "del" ? e.path.slice(0, -1) : e.path;
     walk.forEach((step, i) => {
       if (at === undefined) return;
+      parent = at; key = step;
       if (typeof step !== "string") { at = Array.isArray(at) ? at.find((x: any) => x?.[step.by] === step.is) : undefined; return; }
       if (at[step] === undefined) {
         if (e.op === "del") { at = undefined; return; }
@@ -214,14 +237,33 @@ function applyEdits<T>(d: T, edits: Edit[], name: FileName): T {
     if (e.op === "set") {
       // Whoever checked a chore off first keeps the credit.
       if (name === "log" && e.fresh && at[last as string] !== undefined) continue;
+      if (name === "projects" && last === "status") {
+        if (e.was === "todo" && e.v === "doing" && at.status !== "todo") continue; // the other person already moved it on
+        if (e.was === "doing" && e.v === "todo" && theirDay.has(at.id)) continue;
+      }
       at[last as string] = e.v;
     } else if (e.op === "del") {
-      if (typeof last !== "string") { const i = Array.isArray(at) ? at.findIndex((x: any) => x?.[last.by] === last.is) : -1; if (i >= 0) at.splice(i, 1); }
+      if (typeof last !== "string") { 
+        const i = Array.isArray(at) ? at.findIndex((x: any) => x?.[last.by] === last.is) : -1;
+        if (i < 0) continue;
+        if (name === "lists" && e.was?.done && at[i].done === false) continue;    // unchecked since: it's needed again
+        if (last.by === "day" && e.was && at[i].at !== e.was.at) continue;        // the other person's work day
+        if (saving) lastRemoved.set(last.is, clone(at[i]));
+        at.splice(i, 1);
+        if (last.by === "day" && !at.length && typeof key === "string") delete parent[key];
+      }
       else if (name === "log" && at[last] !== undefined && !same(at[last], e.was)) continue; // someone else's check mark
+      else if (name === "plans" && isObj(at[last]) && isObj(e.was)) {
+        // Take out only what this phone saw; the other one may have added a day, a skip or an "I'll do it" since.
+        const now = at[last], was = e.was as Record<string, unknown>;
+        for (const k of Object.keys(was)) if (same(now[k], was[k])) delete now[k];
+        if (!now.day && last !== "skip") delete now.dayBy;
+        if (!Object.keys(now).length) delete at[last];
+      }
       else delete at[last];
     } else if (Array.isArray(at)) {
       if (e.op === "add") { if (!at.some((x: any) => x?.[e.by] === e.v[e.by])) at.splice(Math.min(e.at ?? at.length, at.length), 0, e.v); }
-      else { const next = [...new Set([...at.filter((x: string) => !e.del.includes(x)), ...e.add])].sort(); at.splice(0, at.length, ...next); }
+      else { const next = [...new Set([...at.filter((x: string) => !e.del.includes(x)), ...e.add])].sort(); at.splice(0, at.length, ...next); if (!next.length && typeof key === "string") delete parent[key]; }
     }
   }
   return d;
@@ -274,6 +316,8 @@ class GitHubStore implements Store {
   private etag: Partial<Record<FileName, string>> = {};
   private cache: Partial<Data> = {};
   private puts: Partial<Record<FileName, number>> = {};
+  /** Versions this phone replaced moments ago. GitHub can still answer with one of them for a little while. */
+  private replaced = new Map<string, number>();
   constructor(private cfg: Config) {}
   private url(name: FileName) {
     const ref = this.cfg.branch ? `?ref=${encodeURIComponent(this.cfg.branch)}` : "";
@@ -291,7 +335,7 @@ class GitHubStore implements Store {
     const puts = this.puts[name] ?? 0;
     const h: Record<string, string> = {};
     if (!fresh && this.etag[name] && this.cache[name]) h["If-None-Match"] = this.etag[name]!;
-    const res = await fetch(this.url(name), { headers: this.headers(h), cache: "no-store" });
+    const res = await ask(this.url(name), { headers: this.headers(h), cache: "no-store" });
     if (res.status === 304) return this.cache[name] as Data[K];
     if (res.status === 404) {
       // The file was here a moment ago, so this is GitHub or the token, not a missing file. Never write starter data over it.
@@ -310,6 +354,7 @@ class GitHubStore implements Store {
     const data = JSON.parse(b64decode(body.content)) as Data[K];
     // A save finished while this was on its way, so what it says is already out of date.
     if (puts !== (this.puts[name] ?? 0)) return this.cache[name] as Data[K];
+    if (!fresh && this.cache[name] && body.sha !== this.sha[name] && Date.now() - (this.replaced.get(name + body.sha) ?? 0) < 15_000) return this.cache[name] as Data[K];
     this.sha[name] = body.sha;
     const et = res.headers.get("ETag");
     if (et) this.etag[name] = et;
@@ -320,11 +365,12 @@ class GitHubStore implements Store {
     const body: Record<string, unknown> = { message, content: b64encode(JSON.stringify(data, null, 1) + "\n") };
     if (this.sha[name]) body.sha = this.sha[name];
     if (this.cfg.branch) body.branch = this.cfg.branch;
-    const res = await fetch(this.url(name).split("?")[0], {
+    const res = await ask(this.url(name).split("?")[0], {
       method: "PUT", headers: this.headers({ "Content-Type": "application/json" }), body: JSON.stringify(body),
     });
     if (!res.ok) throw await httpError(res);
     const out = await res.json();
+    if (this.sha[name]) this.replaced.set(name + this.sha[name], Date.now());
     this.sha[name] = out.content.sha;
     delete this.etag[name];
     (this.cache as any)[name] = data;
@@ -352,6 +398,17 @@ class GitHubStore implements Store {
   }
 }
 
+/** fetch with a time limit, so one request that never answers can't hold up every later save. */
+async function ask(url: string, init: RequestInit): Promise<Response> {
+  const stop = new AbortController();
+  const timer = setTimeout(() => stop.abort(), 20_000);
+  try {
+    const res = await fetch(url, { ...init, signal: stop.signal });
+    const body = res.status === 304 || res.status === 204 ? null : await res.text();
+    return new Response(body, { status: res.status, headers: res.headers });
+  } catch (e) { throw e instanceof TypeError ? e : new TypeError("No answer"); }
+  finally { clearTimeout(timer); }
+}
 const pause = (ms: number) => new Promise((done) => setTimeout(done, ms));
 
 async function httpError(res: Response): Promise<HttpError> {
@@ -532,7 +589,9 @@ function useData(store: Store | null, repo: string) {
   const [sync, setSync] = useState<SyncState>("idle");
   const baseRef = useRef<Data | null>(null);
   const waitingRef = useRef<Change[]>([]);
-  const stored = useRef(true);      // false while the phone refuses to store anything, so the copy in memory counts
+  const stored = useRef(true);      // false while the phone refuses to store the list
+  const kept = useRef(new Set<string>()); // changes that made it into storage; the rest live only in this tab
+  const dropped = useRef(new Set<string>()); // saved or undone here, though a full phone may still have them stored
   const flushing = useRef(false);
   const changes = useRef(0);        // goes up with every change, so a slower, older answer can be ignored
   const me = useMemo(() => uid("t"), []);
@@ -540,12 +599,18 @@ function useData(store: Store | null, repo: string) {
 
   const setBase = useCallback((d: Data | null) => { baseRef.current = d; setBaseState(d); }, []);
   // The waiting list lives in storage, not in this tab: every open tab adds to and sends from the same one.
-  const readBox = useCallback(() => (stored.current ? lsJson<Change[]>(boxKey) ?? [] : waitingRef.current), [boxKey]);
+  const readBox = useCallback((): Change[] => {
+    const list = lsJson<Change[]>(boxKey), ok = Array.isArray(list) ? list.filter((c) => c && c.id && Array.isArray(c.edits) && !dropped.current.has(c.id)) : [];
+    return stored.current ? ok : [...ok, ...waitingRef.current.filter((c) => !kept.current.has(c.id))];
+  }, [boxKey]);
   const writeBox = useCallback((list: Change[]) => {
+    const ids = new Set(list.map((c) => c.id));
+    readBox().forEach((c) => { if (!ids.has(c.id)) dropped.current.add(c.id); });
     waitingRef.current = list;
     stored.current = lsKeep(boxKey, JSON.stringify(list));
+    if (stored.current) kept.current = ids;
     setWaitingState(list);
-  }, [boxKey]);
+  }, [boxKey, readBox]);
   const fold = useCallback((c: Change) => {
     const d = baseRef.current;
     if (d) setBase({ ...d, [c.name]: applyEdits(clone(d[c.name]), c.edits, c.name) });
@@ -570,6 +635,17 @@ function useData(store: Store | null, repo: string) {
   }, [leaseKey, me]);
   const release = useCallback(() => { if (lsJson<{ id: string }>(leaseKey)?.id === me) lsDel(leaseKey); }, [leaseKey, me]);
 
+  /** Matches this tab to the stored list. What left the list was saved by another tab, so it's in the data repo now. */
+  const catchUp = useCallback(() => {
+    const now = readBox(), left = new Set(now.map((c) => c.id));
+    const gone = waitingRef.current.filter((c) => !left.has(c.id));
+    if (!gone.length && now.length === waitingRef.current.length) return;
+    changes.current++;
+    gone.forEach(fold);
+    if (stored.current) { waitingRef.current = now; kept.current = left; setWaitingState(now); } else writeBox(now);
+    if (!now.length && !flushing.current) { setSync("idle"); setError(null); }
+  }, [readBox, writeBox, fold]);
+
   const reload = useCallback(async (): Promise<void> => {
     if (!store) return;
     const at = changes.current;
@@ -582,20 +658,32 @@ function useData(store: Store | null, repo: string) {
   }, [store, setBase, fail]);
 
   const flush = useCallback(async () => {
-    if (!store || flushing.current || !readBox().length) return;
+    if (!store || flushing.current) return;
+    if (!readBox().length) { setSync((x) => (x === "saving" ? "idle" : x)); return; }
     flushing.current = true;
+    const refused = new Set<FileName>();
+    let problem: unknown = null;
     try {
-      for (let c = readBox()[0]; c; c = readBox()[0]) {
+      for (;;) {
+        const c = readBox().find((x) => !refused.has(x.name));
+        if (!c) break;
         setSync("saving");
         if (!await claim()) { window.setTimeout(() => flushRef.current(), 5000); return; }
-        const { name, edits, message, id } = c;
-        const saved = await store.save(name, (d) => applyEdits(d, edits, name), message);
+        let saved: Data[FileName];
+        try { saved = await store.save(c.name, (d) => applyOnce(d, c), c.message); }
+        catch (e) {
+          if (!(e instanceof HttpError)) throw e;
+          // GitHub refused this file. Its changes keep their order and wait; the other files carry on.
+          refused.add(c.name);
+          problem = e;
+          continue;
+        }
         changes.current++;
-        if (baseRef.current) setBase({ ...baseRef.current, [name]: saved });
-        writeBox(readBox().filter((x) => x.id !== id));
+        if (baseRef.current) setBase({ ...baseRef.current, [c.name]: saved });
+        writeBox(readBox().filter((x) => x.id !== c.id));
       }
-      setSync("idle");
-      setError(null);
+      if (problem) fail(problem);
+      else { setSync("idle"); setError(null); }
     } catch (e) { fail(e); }
     finally { flushing.current = false; release(); }
   }, [store, readBox, writeBox, claim, release, setBase, fail]);
@@ -610,24 +698,16 @@ function useData(store: Store | null, repo: string) {
     setWaitingState(waitingRef.current);
     reload().then(() => flush());
     if (!store || store.kind !== "github") return;
-    const tick = () => { if (document.visibilityState === "visible") flush().then(reload); };
+    const tick = () => { if (document.visibilityState === "visible") { catchUp(); flush().then(reload); } };
     const onHide = () => { if (document.visibilityState !== "visible") release(); };
-    const onStorage = (e: StorageEvent) => {
-      if (e.key !== boxKey) return;
-      // Another tab added a change or finished saving some. What left the list is in the data repo now.
-      const now = lsJson<Change[]>(boxKey) ?? [], left = new Set(now.map((c) => c.id));
-      changes.current++;
-      waitingRef.current.filter((c) => !left.has(c.id)).forEach(fold);
-      waitingRef.current = now;
-      setWaitingState(now);
-      if (!now.length && !flushing.current) { setSync("idle"); setError(null); }
-    };
+    const onStorage = (e: StorageEvent) => { if (e.key === boxKey) catchUp(); };
     const id = window.setInterval(tick, 30_000);
     document.addEventListener("visibilitychange", tick);
     document.addEventListener("visibilitychange", onHide);
     window.addEventListener("focus", tick);
     window.addEventListener("online", tick);
     window.addEventListener("pagehide", release);
+    window.addEventListener("pageshow", tick);
     window.addEventListener("storage", onStorage);
     return () => {
       window.clearInterval(id);
@@ -636,9 +716,10 @@ function useData(store: Store | null, repo: string) {
       window.removeEventListener("focus", tick);
       window.removeEventListener("online", tick);
       window.removeEventListener("pagehide", release);
+      window.removeEventListener("pageshow", tick);
       window.removeEventListener("storage", onStorage);
     };
-  }, [store, boxKey, reload, flush, release, readBox, fold, setBase]);
+  }, [store, boxKey, reload, flush, release, readBox, catchUp, setBase]);
 
   const data = useMemo<Data | null>(() => (base ? withChanges(base, waiting) : null), [base, waiting]);
 
@@ -647,6 +728,11 @@ function useData(store: Store | null, repo: string) {
     const before = withChanges(baseRef.current, readBox())[name];
     const edits = diff(before, JSON.parse(JSON.stringify(fn(clone(before)))));
     if (!edits.length) return;
+    // A day always travels with who picked it, even if the name is the same as before.
+    if (name === "plans") for (const e of [...edits]) if (e.op === "set" && e.path[2] === "day" && !edits.some((x) => x.path[1] === e.path[1] && x.path[2] === "dayBy")) {
+      const by = (fn(clone(before)) as Plans).items[e.path[1] as string]?.dayBy;
+      if (by) edits.push({ op: "set", path: ["items", e.path[1], "dayBy"], v: by });
+    }
     changes.current++;
     writeBox([...readBox(), { id: uid("w"), name, message, edits }]);
     setSync("saving");
@@ -866,7 +952,7 @@ function makeActions(data: Data, me: Person, mutate: Mutate, toast: Ctx["toast"]
       const idx = data.house.chores.findIndex((x) => x.id === c.id);
       mutate("house", (d) => ({ ...d, chores: d.chores.filter((x) => x.id !== c.id) }), `${N} removed chore "${c.title}"`);
       toast(`Removed ${c.title}`, () => mutate("house", (d) => {
-        if (!d.chores.some((x) => x.id === snapshot.id)) d.chores.splice(Math.max(0, idx), 0, snapshot);
+        if (!d.chores.some((x) => x.id === snapshot.id)) d.chores.splice(Math.max(0, idx), 0, asRemoved(snapshot));
         return d;
       }, `${N} restored chore "${c.title}"`));
     },
@@ -888,7 +974,7 @@ function makeActions(data: Data, me: Person, mutate: Mutate, toast: Ctx["toast"]
       const snapshot = clone(p);
       mutate("projects", (d) => ({ ...d, projects: d.projects.filter((x) => x.id !== p.id) }), `${N} deleted project "${p.task}"`);
       toast(`Deleted ${p.task}`, () => mutate("projects", (d) => {
-        if (!d.projects.some((x) => x.id === snapshot.id)) d.projects.unshift(snapshot);
+        if (!d.projects.some((x) => x.id === snapshot.id)) d.projects.unshift(asRemoved(snapshot));
         return d;
       }, `${N} restored project "${p.task}"`));
     },
@@ -2054,10 +2140,10 @@ function useFeed(): FeedItem[] {
  *  so an update that arrives late (the other phone had no signal) still shows as new. */
 interface Seen { before: string; ids: string[] }
 const seenId = (f: FeedItem) => `${f.id}@${f.at}`;
+const SEEN_IDS_KEY = (p: Person) => `lc:seenids:${p}`;
 function readSeen(me: Person): Seen {
-  const raw = lsGet(SEEN_KEY(me)) ?? "";
-  if (raw.startsWith("{")) { const s = lsJson<Seen>(SEEN_KEY(me)); if (s && Array.isArray(s.ids)) return s; }
-  return { before: raw.startsWith("{") ? "" : raw, ids: [] };
+  const s = lsJson<Seen>(SEEN_IDS_KEY(me));
+  return s && Array.isArray(s.ids) ? { before: s.before ?? "", ids: s.ids } : { before: lsGet(SEEN_KEY(me)) ?? "", ids: [] };
 }
 const isNew = (f: FeedItem, me: Person, seen: Seen) => f.by !== me && f.at > seen.before && !seen.ids.includes(seenId(f));
 
@@ -2074,7 +2160,8 @@ function useUnread() {
   return feed.filter((f) => isNew(f, me, seen) && !(f.isRequest && f.a?.status === "open" && f.a.to !== me));
 }
 function markSeen(me: Person, feed: FeedItem[]) {
-  lsSet(SEEN_KEY(me), JSON.stringify({ before: readSeen(me).before, ids: feed.filter((f) => f.by !== me).map(seenId) }));
+  lsSet(SEEN_IDS_KEY(me), JSON.stringify({ before: readSeen(me).before, ids: feed.filter((f) => f.by !== me).map(seenId) }));
+  lsSet(SEEN_KEY(me), nowIso()); // still kept for older versions of the app
   window.dispatchEvent(new Event("lc:seen"));
 }
 function summarizeUnread(items: FeedItem[]): string {
@@ -2743,7 +2830,7 @@ function ListsView() {
               <button type="button" className="btn-quiet" onClick={() => {
                 const removed = list.items.filter((i) => i.done);
                 editList(list.id, (l) => { l.items = l.items.filter((i) => !i.done); }, `${N} cleared checked items from ${list.name}`);
-                toast(`Cleared ${removed.length} checked`, () => editList(list.id, (l) => { for (const r of removed) if (!l.items.some((x) => x.id === r.id)) l.items.push(r); }, `${N} restored checked items`));
+                toast(`Cleared ${removed.length} checked`, () => editList(list.id, (l) => { for (const r of removed) if (!l.items.some((x) => x.id === r.id)) l.items.push(asRemoved(r)); }, `${N} restored checked items`));
               }}>Clear checked items</button>
             )}
             <button type="button" className="btn-quiet" onClick={() => { setName(list.name); setNaming("rename"); }}>Rename list</button>
@@ -2751,7 +2838,7 @@ function ListsView() {
               const snapshot = clone(list);
               mutate("lists", (d) => ({ ...d, lists: d.lists.filter((l) => l.id !== list.id) }), `${N} deleted list ${list.name}`);
               setActive(data.lists.lists.find((l) => l.id !== list.id)?.id ?? "");
-              toast(`Deleted ${list.name}`, () => mutate("lists", (d) => { if (!d.lists.some((l) => l.id === snapshot.id)) d.lists.push(snapshot); return d; }, `${N} restored list ${snapshot.name}`));
+              toast(`Deleted ${list.name}`, () => mutate("lists", (d) => { if (!d.lists.some((l) => l.id === snapshot.id)) d.lists.push(asRemoved(snapshot)); return d; }, `${N} restored list ${snapshot.name}`));
             }}>Delete list</button>
           </div>
         </>
@@ -2763,7 +2850,7 @@ function ListsView() {
             const snapshot = clone(item);
             editList(list.id, (l) => { l.items = l.items.filter((x) => x.id !== item.id); }, `${N} removed "${item.text}"`);
             setOpenItem(null);
-            toast(`Removed ${item.text}`, () => editList(list.id, (l) => { if (!l.items.some((x) => x.id === snapshot.id)) l.items.push(snapshot); }, `${N} restored "${snapshot.text}"`));
+            toast(`Removed ${item.text}`, () => editList(list.id, (l) => { if (!l.items.some((x) => x.id === snapshot.id)) l.items.push(asRemoved(snapshot)); }, `${N} restored "${snapshot.text}"`));
           }} />
       )}
     </section>
